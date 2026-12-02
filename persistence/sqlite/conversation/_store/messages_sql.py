@@ -19,6 +19,21 @@ from persistence.sqlite.conversation._store.sql_common import _placeholders
 logger = logging.getLogger("hermes_state")  # caplog tests pin the origin module's name
 
 
+# F-02: secrets are masked before any value is bound to a ``messages`` write. The boot canary runs ONCE,
+# here at first import of the transcript SQL (before any row can be written), and fails closed.
+from agent import persist_redaction as _persist_redaction
+from agent.persist_redaction_selfcheck import boot_selfcheck as _boot_redaction_selfcheck
+
+_boot_redaction_selfcheck()
+
+
+def _redact_for_persist(value: Any) -> Any:
+    """Mask provider-shaped secrets in a value about to be persisted: ``str`` → masked ``str``;
+    list/dict (structured content, tool calls, reasoning items) → same shape with every string leaf
+    masked; other scalars and ``None`` unchanged. Idempotent, so re-encoding a stored row is a no-op."""
+    return _persist_redaction.redact_value(value)
+
+
 _INSERT_MESSAGE_SQL = """INSERT INTO messages (session_id, role, content, tool_call_id,
                    tool_calls, tool_name, effect_disposition, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,

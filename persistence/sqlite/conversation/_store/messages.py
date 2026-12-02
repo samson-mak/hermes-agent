@@ -33,7 +33,8 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
-    _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
+    _lineage_rows_sql, _parse_tool_calls, _redact_for_persist, _scrub_surrogates, _stale_holder,
+    _tool_calls_count, _tool_calls_len, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
@@ -61,17 +62,23 @@ def _encode_content(content: Any) -> Any:
     raw, sqlite3 raises UnicodeEncodeError and the session silently stops persisting. Pairs with
     :meth:`_decode_content`.
 
+    Provider-shaped secrets are masked here (F-02, :func:`_redact_for_persist`): every INSERT/UPDATE of
+    ``messages.content`` and every content-identity lookup binds this encoding, so stored rows never hold
+    a secret and a live (unmasked) message still matches the row it produced. Idempotent.
+
     A literal string carrying the reserved ``\\x00json:`` prefix is indistinguishable from
     stored structured content, so it is JSON-string-wrapped (decoded back verbatim on read)
     instead of written raw — a crafted import can't smuggle the marker in and have the read
     path decode attacker-chosen structure."""
     if isinstance(content, str):
-        content = _sanitize_surrogates(content)
+        content = _redact_for_persist(_sanitize_surrogates(content))
         if not content.startswith(_CONTENT_JSON_PREFIX):
             return content
         # Fall through: escape the reserved prefix by double-encoding the literal.
     elif content is None or isinstance(content, (bytes, int, float)):
         return content
+    else:
+        content = _redact_for_persist(content)  # multimodal parts / dicts: mask every string leaf
     try:
         return _CONTENT_JSON_PREFIX + json.dumps(content)  # ensure_ascii escapes surrogates: bindable
     except (TypeError, ValueError):
@@ -192,11 +199,15 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
     message_timestamp: float, *, keep_reasoning: bool) -> tuple:
     """Bind values for ``_INSERT_MESSAGE_SQL`` from one message dict (*tool_calls* already parsed;
     *keep_reasoning* False NULLs every reasoning column). ``platform_message_id`` falls back to
-    ``message_id`` (yuanbao's message-dict convention)."""
-    _str_or_none = lambda v: _scrub_surrogates(v) if isinstance(v, str) else None
-    _reasoning = lambda key: msg.get(key) if keep_reasoning else None
+    ``message_id`` (yuanbao's message-dict convention).
+
+    The single bind point of every ``messages`` INSERT (append, batch flush, replace, compaction, import,
+    detached results): content (via :func:`_encode_content`), ``api_content``, tool calls and the reasoning
+    columns are secret-masked here (F-02); the caller's live dict is left untouched."""
+    _str_or_none = lambda v: _redact_for_persist(_scrub_surrogates(v)) if isinstance(v, str) else None
+    _reasoning = lambda key: _redact_for_persist(msg.get(key)) if keep_reasoning else None
     encoded_content = _encode_content(msg.get("content"))
-    encoded_tool_calls = json.dumps(tool_calls) if tool_calls else None
+    encoded_tool_calls = json.dumps(_redact_for_persist(tool_calls)) if tool_calls else None
     encoded_tool_name = _scrub_surrogates(msg.get("tool_name"))
     display_metadata = msg.get("display_metadata")
     if msg.get(DATA_USE) and isinstance(display_metadata, (dict, type(None))):
@@ -725,7 +736,7 @@ def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -
     kept-prefix match compares. *content* is passed through the loader's lens first so a message
     read back from the DB matches the row it came from."""
     return (role, _encode_content(_loaded_view_content(role, content)), tool_call_id,
-            json.dumps(tool_calls) if tool_calls else None)
+            json.dumps(_redact_for_persist(tool_calls)) if tool_calls else None)  # masked like the stored row
 
 
 def _stamp_kept_live_prefix(holder: StoreHolder, live: list, messages: list[dict[str, Any]]) -> int:
