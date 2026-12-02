@@ -313,9 +313,30 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
     return " ".join(g for g in tool_guidance if g) or None
 
 
+def _index_names_only_categories() -> frozenset[str]:
+    """Skill categories rendered names-only in the prompt index.
+
+    Read from config ``skills.index_names_only`` (a list of category names). A category's
+    skills keep their index rows' NAMES but lose their descriptions, which is where the
+    byte cost of the index lives. Fail-open: any config problem means "no demotion".
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly().get("skills") or {}).get("index_names_only")
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return frozenset()
+        # _render_skills_index matches on the top-level segment, so a nested entry demotes its parent.
+        tops = (c.strip().split("/", 1)[0].strip() for c in raw if isinstance(c, str))
+        return frozenset(t for t in tops if t)
+    except Exception:
+        return frozenset()
+
+
 def _skills_prompt(agent: Any) -> str:
-    """Skills index (empty without skills tools).  Focus mode demotes non-coding
-    categories to names-only — never hidden, every name stays visible."""
+    """Skills index (empty without skills tools).  Focus mode and ``skills.index_names_only``
+    demote categories to names-only — never hidden, every name stays visible."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     from tools import schemas as tool_schemas
@@ -325,6 +346,7 @@ def _skills_prompt(agent: Any) -> str:
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
     except Exception:
         _compact_cats = frozenset()
+    _compact_cats = frozenset(_compact_cats or ()) | _index_names_only_categories()
     return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
 
