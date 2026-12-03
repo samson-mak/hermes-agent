@@ -3,6 +3,13 @@ import asyncio
 import hashlib
 import json
 import uuid
+from datetime import UTC
+
+
+def bind_profile_scope(home):
+    """Lazy import of agent.runtime_scope.bind_profile_scope for patchability in tests."""
+    from agent.runtime_scope import bind_profile_scope as _bind_profile_scope
+    return _bind_profile_scope(home)
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -152,6 +159,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         error = f'{error_type_name(exc)}: {exc}'
         return False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error
 
+
+
 def reconcile_pending(*, allow_connect=True):
     """Observe prepared fires; never submit missing or interrupted work.
 
@@ -168,11 +177,23 @@ def reconcile_pending(*, allow_connect=True):
     from cron.scheduler_bookkeeping import fail_empty_response, finish_completed_run
     from utils import atomic_json_write
     import logging
+    import os
+    from datetime import datetime
 
     root = get_hermes_home() / 'cron' / 'admissions'
+    max_attempts = int(os.environ.get('HERMES_CRON_RECOVERY_MAX_ATTEMPTS', '40'))
+    if max_attempts < 1:
+        max_attempts = 40
+
     for journal in sorted(root.glob('*.json')):
+        record = None
+        params = {}
         try:
             record = json.loads(journal.read_text(encoding='utf-8-sig'))
+            if not isinstance(record, dict):
+                raise ValueError('journal record is not a dict')
+            if record.get('recovery_exhausted'):
+                continue
             params = record['params']
             if journal != journal_path(params['job_id'], params['request_id']):
                 raise ValueError('cron journal identity conflict')
@@ -227,10 +248,38 @@ def reconcile_pending(*, allow_connect=True):
             # The canonical receipt supplies the result; a dead scheduler's fire claim does not
             # authorize replay and must not prevent finishing its durable bookkeeping.
             fence = _FireOwnership(dict(job, fire_claim=None))
-            _save_compose_deliver(delivery, fence, answer, output, adapters=None, loop=None,
-                                 verbose=False, execution_token=None)
-            fail_empty_response(delivery, answer)
-            if finish_completed_run(delivery, None, params['request_id'], recovered=True):
-                _lift_pause(params['job_id'], record.get('pause_recorded'))
+            home = get_hermes_home()
+            with bind_profile_scope(home):
+                _save_compose_deliver(delivery, fence, answer, output, adapters=None, loop=None,
+                                     verbose=False, execution_token=None)
+                fail_empty_response(delivery, answer)
+                if finish_completed_run(delivery, None, params['request_id'], recovered=True):
+                    _lift_pause(params['job_id'], record.get('pause_recorded'))
         except Exception:
-            logging.getLogger(__name__).warning('Cron receipt recovery deferred: %s', journal, exc_info=True)
+            logger = logging.getLogger(__name__)
+            if record is None or not isinstance(record, dict):
+                logger.warning('Cron receipt recovery deferred (unparseable journal): %s', journal, exc_info=True)
+                continue
+            attempts = record.get('recovery_attempts', 0) + 1
+            record['recovery_attempts'] = attempts
+            try:
+                atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
+            except Exception as write_exc:
+                logger.debug('Failed to persist recovery_attempts counter: %s', write_exc, exc_info=True)
+            if attempts >= max_attempts:
+                record['recovery_exhausted'] = True
+                record['recovery_exhausted_at'] = datetime.now(UTC).isoformat()
+                try:
+                    atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
+                except Exception as write_exc:
+                    logger.debug('Failed to persist recovery_exhausted flag: %s', write_exc, exc_info=True)
+                job_id = record.get('params', {}).get('job_id')
+                request_id = record.get('params', {}).get('request_id')
+                logger.error('Cron receipt recovery exhausted after %d attempts: %s (job_id=%s, request_id=%s)',
+                           attempts, journal, job_id, request_id)
+            else:
+                should_log_traceback = attempts <= 3 or attempts % 10 == 0
+                if should_log_traceback:
+                    logger.warning('Cron receipt recovery deferred (attempt %d/%d): %s', attempts, max_attempts, journal, exc_info=True)
+                else:
+                    logger.warning('Cron receipt recovery deferred (attempt %d/%d): %s', attempts, max_attempts, journal)
